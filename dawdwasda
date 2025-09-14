@@ -1,0 +1,170 @@
+# rag_demo.py
+# Minimal RAG system: fetch -> chunk -> embed -> index -> retrieve -> answer
+# Run: python rag_demo.py
+# Then: uvicorn rag_demo:app --reload  (to serve the FastAPI app)
+
+import requests
+from bs4 import BeautifulSoup
+from sentence_transformers import SentenceTransformer
+import numpy as np
+import faiss
+import openai     # used for final generation; you can swap to other LLMs
+from fastapi import FastAPI
+from pydantic import BaseModel
+import os
+
+# -------------------------
+# Configuration / API keys
+# -------------------------
+# Put your OpenAI key in the environment (if you use openai for generation/embeddings)
+# export OPENAI_API_KEY="sk-..."
+openai.api_key = os.getenv("OPENAI_API_KEY")  # only needed if using OpenAI API
+
+# -------------------------
+# 1) Scraper: fetch & extract text
+# -------------------------
+def fetch_text_from_url(url: str) -> str:
+    """
+    Fetches a web page and extracts visible text.
+    Libraries:
+    - requests: perform HTTP GET
+    - BeautifulSoup: parse HTML and pull out text nodes
+    """
+    resp = requests.get(url, timeout=10)
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, "html.parser")
+
+    # Basic strategy: remove scripts/styles and get visible text
+    for tag in soup(["script", "style", "noscript"]):
+        tag.extract()
+    text = soup.get_text(separator=" ")
+    # Simple whitespace cleanup
+    text = " ".join(text.split())
+    return text
+
+# -------------------------
+# 2) Chunking: split into passages
+# -------------------------
+def chunk_text(text: str, max_tokens: int = 250) -> list[str]:
+    """
+    Naive chunker by words. In production, chunk by tokens (e.g. tiktoken) or
+    by sentence boundaries; keep some overlap between chunks.
+    """
+    words = text.split()
+    chunks = []
+    i = 0
+    while i < len(words):
+        chunk = words[i:i + max_tokens]
+        chunks.append(" ".join(chunk))
+        i += max_tokens  # no overlap for simplicity
+    return chunks
+
+# -------------------------
+# 3) Embeddings: sentence-transformers
+# -------------------------
+# SentenceTransformer gives you a local embedding model (no external calls)
+embed_model = SentenceTransformer("all-MiniLM-L6-v2")  # lightweight, fast
+
+def embed_texts(texts: list[str]) -> np.ndarray:
+    """
+    Returns numpy array shape (n_texts, d)
+    sentence-transformers returns float32 embeddings ready for FAISS.
+    """
+    embs = embed_model.encode(texts, show_progress_bar=False, convert_to_numpy=True)
+    return embs.astype("float32")
+
+# -------------------------
+# 4) Vector store: FAISS
+# -------------------------
+# We'll build a simple in-memory FAISS index (IVF or IndexFlat for small datasets)
+index = None
+documents = []   # parallel list storing the original chunks and source URLs
+
+def build_faiss_index(embeddings: np.ndarray):
+    """
+    Build a FAISS index for cosine/similarity search.
+    For small datasets, IndexFlatIP is easiest (inner product). We normalize vectors for cosine.
+    """
+    global index
+    d = embeddings.shape[1]
+    # normalize for cosine similarity
+    faiss.normalize_L2(embeddings)
+    index = faiss.IndexFlatIP(d)  # inner product (after normalization == cosine)
+    index.add(embeddings)
+
+def search_index(query_embedding: np.ndarray, k: int = 4):
+    """
+    Returns indices and scores of top-k similar chunks
+    """
+    faiss.normalize_L2(query_embedding)
+    D, I = index.search(query_embedding, k)
+    return I[0], D[0]
+
+# -------------------------
+# 5) Query: retrieve + generate
+# -------------------------
+def generate_answer_with_openai(question: str, retrieved_chunks: list[str]) -> str:
+    """
+    Use an LLM to generate an answer given context.
+    We prepend the context (retrieved chunks) and ask the model to answer the question using only that context.
+    You can swap in any LLM provider here (OpenAI, Hugging Face, local model).
+    """
+    context = "\n\n".join(retrieved_chunks)
+    prompt = f"You are an assistant. Use ONLY the provided context to answer the question.\n\nCONTEXT:\n{context}\n\nQUESTION: {question}\n\nAnswer concisely and cite the chunk lines you used."
+    # Example using OpenAI's ChatCompletion (adjust model name to available ones)
+    resp = openai.ChatCompletion.create(
+        model="gpt-4o-mini",  # use a model you have access to; otherwise use gpt-4o or gpt-4o-mini or gpt-3.5-turbo
+        messages=[{"role":"user", "content": prompt}],
+        max_tokens=400
+    )
+    return resp.choices[0].message.content.strip()
+
+# -------------------------
+# 6) Putting it together
+# -------------------------
+def ingest_url(url: str):
+    """
+    Fetch, chunk, embed, and add to FAISS index. We store the chunks in 'documents' for retrieval context.
+    """
+    text = fetch_text_from_url(url)
+    chunks = chunk_text(text)
+    embs = embed_texts(chunks)
+    # append texts to documents and build index (naive: rebuild every ingestion)
+    base_idx = len(documents)
+    for c in chunks:
+        documents.append({"text": c, "source": url})
+    if index is None:
+        build_faiss_index(embs)
+    else:
+        # if index already exists: add new embeddings
+        faiss.normalize_L2(embs)
+        index.add(embs)
+
+# -------------------------
+# 7) API: FastAPI app so you can query from the web
+# -------------------------
+app = FastAPI()
+
+class QueryRequest(BaseModel):
+    question: str
+
+@app.post("/query")
+def query(req: QueryRequest):
+    # 1) embed query using same model
+    q_emb = embed_texts([req.question])
+    # 2) search FAISS
+    idxs, scores = search_index(q_emb, k=4)
+    # 3) map indices to chunks and gather context
+    retrieved = [documents[i]["text"] + f"\n\nSource: {documents[i]['source']}" for i in idxs]
+    # 4) ask LLM to answer using those retrieved chunks
+    answer = generate_answer_with_openai(req.question, retrieved)
+    return {"answer": answer, "sources": [documents[i]["source"] for i in idxs], "scores": scores.tolist()}
+
+# -------------------------
+# Example ingestion (run once)
+# -------------------------
+if __name__ == "__main__":
+    # example: ingest two pages
+    ingest_url("https://en.wikipedia.org/wiki/Retrieval-augmented_generation")
+    ingest_url("https://en.wikipedia.org/wiki/Artificial_intelligence")
+    print("Ingested", len(documents), "chunks. Run `uvicorn rag_demo:app --reload` to start the API.")
